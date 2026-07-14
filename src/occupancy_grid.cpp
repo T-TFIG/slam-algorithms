@@ -2,11 +2,22 @@
 
 namespace cartographer_reinvented
 {
-    OccupancyGrid::OccupancyGrid(int width, int height, float resolution, float origin_x, float origin_y): 
-    width_(width), height_(height), resolution_(resolution), origin_x_(origin_x), origin_y_(origin_y) {}
+    OccupancyGrid::OccupancyGrid(int width, int height, float resolution, float origin_x, float origin_y)
+    : width_(width), height_(height), resolution_(resolution), origin_x_(origin_x), origin_y_(origin_y)
+    {
+        log_odds_.resize(width_ * height_, 0.0f);
+    }
+
+    OccupancyGrid::OccupancyGrid(const SlamConfig & config)
+    : width_(config.width), height_(config.height), resolution_(config.resolution),
+      origin_x_(-(config.width * config.resolution) / 2.0f),
+      origin_y_(-(config.height * config.resolution) / 2.0f)
+    {
+        log_odds_.resize(width_ * height_, 0.0f);
+    }
 
 
-    static std::vector<Eigen::Vector2f> laser_to_cartesian(sensor_msgs::msg::LaserScan & scan)
+    std::vector<Eigen::Vector2f> OccupancyGrid::laser_to_cartesian(const sensor_msgs::msg::LaserScan & scan)
     {
         double angle_min = scan.angle_min;
         double angle_max = scan.angle_max;
@@ -111,13 +122,101 @@ namespace cartographer_reinvented
 
     }
 
-    void OccupancyGrid::insert_scan(const std::vector<Eigen::Vector2f> & points, float robot_x, float robot_y, float robot_theta)
+    // One level of Hector-style Gauss-Newton scan-to-map matching against `grid`.
+    // Minimises sum_i (1 - M(S_i(xi)))^2 where M is the interpolated occupancy
+    // probability and S_i(xi) maps a scan point into the map at pose xi=(x,y,th).
+    // Unlike fixed-step gradient descent, GN uses the local curvature (H) to take
+    // a properly-scaled step, so it converges in a handful of iterations instead
+    // of crawling — this is what makes the correction actually track the robot.
+    static void gauss_newton_level(const OccupancyGrid & grid,
+                                   const std::vector<Eigen::Vector2f> & points,
+                                   float & robot_x, float & robot_y, float & robot_theta,
+                                   int max_iterations)
     {
+        for (int iter = 0; iter < max_iterations; ++iter)
+        {
+            float cos_theta = std::cos(robot_theta);
+            float sin_theta = std::sin(robot_theta);
+
+            Eigen::Matrix3f H = Eigen::Matrix3f::Zero();
+            Eigen::Vector3f b = Eigen::Vector3f::Zero();
+
+            for (const auto & p_local : points)
+            {
+                float wx = (p_local.x() * cos_theta) - (p_local.y() * sin_theta) + robot_x;
+                float wy = (p_local.x() * sin_theta) + (p_local.y() * cos_theta) + robot_y;
+
+                float M = grid.interpolate(wx, wy);
+                Eigen::Vector2f grad = grid.gradient(wx, wy);
+
+                // dS/dtheta for this point
+                float dwx_dtheta = -p_local.x() * sin_theta - p_local.y() * cos_theta;
+                float dwy_dtheta =  p_local.x() * cos_theta - p_local.y() * sin_theta;
+
+                // J = dM/dxi  (1x3): [dM/dx, dM/dy, dM/dtheta]
+                Eigen::Vector3f J;
+                J(0) = grad.x();
+                J(1) = grad.y();
+                J(2) = grad.x() * dwx_dtheta + grad.y() * dwy_dtheta;
+
+                float residual = 1.0f - M;   // want M -> 1 on occupied cells
+                H += J * J.transpose();
+                b += J * residual;
+            }
+
+            // Levenberg-style damping keeps H invertible when the scan is
+            // geometrically degenerate (e.g. a single flat wall gives no
+            // information along it) instead of producing a wild step.
+            H += 1e-3f * Eigen::Matrix3f::Identity();
+
+            Eigen::Vector3f delta = H.ldlt().solve(b);
+            if (!delta.allFinite()) break;
+
+            robot_x     += delta(0);
+            robot_y     += delta(1);
+            robot_theta += delta(2);
+
+            // converged: further iterations won't move the pose meaningfully
+            if (delta.head<2>().norm() < 1e-4f && std::abs(delta(2)) < 1e-4f) break;
+        }
+
+        robot_theta = std::atan2(std::sin(robot_theta), std::cos(robot_theta));
+    }
+
+    void OccupancyGrid::localization(const std::vector<Eigen::Vector2f> & points,
+                                      float & robot_x, float & robot_y, float & robot_theta,
+                                      int max_iterations, float /*learning_rate*/, int downsample_factor) const
+    {
+        if (points.empty()) return;
+
+        // Coarse-to-fine: match on a heavily downsampled (blurred) grid first so a
+        // far-off initial guess still finds the right basin, then refine on finer
+        // grids for accuracy. This makes the matcher robust to the large per-scan
+        // pose jumps that happen during fast rotation, which single-resolution
+        // matching handles poorly.
+        for (int factor = std::max(downsample_factor, 1); factor >= 1; factor /= 2)
+        {
+            if (factor == 1)
+            {
+                gauss_newton_level(*this, points, robot_x, robot_y, robot_theta, max_iterations);
+                break;
+            }
+            OccupancyGrid coarse = downsample(factor);
+            gauss_newton_level(coarse, points, robot_x, robot_y, robot_theta, max_iterations);
+        }
+    }
+
+    float OccupancyGrid::insert_scan(const std::vector<Eigen::Vector2f> & points, float robot_x, float robot_y, float robot_theta)
+    {
+
         int robot_cx = 0, robot_cy = 0;
         world_to_cell(robot_x, robot_y, robot_cx, robot_cy);
 
         float cos_theta = std::cos(robot_theta);
         float sin_theta = std::sin(robot_theta);
+
+        float total_map_change = 0.0f;
+        int valid_points_count = 0;
 
         for (const auto & p_local : points)
         {
@@ -127,10 +226,23 @@ namespace cartographer_reinvented
             int hit_cx = 0, hit_cy = 0;
             world_to_cell(wx, wy, hit_cx, hit_cy);
 
-            bresenham(robot_cx, robot_cy, hit_cx, hit_cy);
+            if (in_bounds(hit_cx, hit_cy))
+            {
+                float current_log_odds = get_log_odds(hit_cx, hit_cy);
 
+                float next_log_odds = std::min(current_log_odds + L_OCC, L_MAX);
+                float cell_delta = std::abs(next_log_odds - current_log_odds);
+
+                total_map_change += cell_delta;
+                valid_points_count++;
+            }
+
+            bresenham(robot_cx, robot_cy, hit_cx, hit_cy);
             update_hit(hit_cx, hit_cy);
         }
+
+        if (valid_points_count == 0) return 0.0f;
+        return total_map_change / static_cast<float>(valid_points_count);
         
     }
 
@@ -267,13 +379,15 @@ namespace cartographer_reinvented
         return Eigen::Vector2f(grad_x, grad_y);
     }
 
+
     OccupancyGrid OccupancyGrid::downsample(int factor) const
     {
         int new_width = width_ / factor;
         int new_height = height_ / factor;
-        int new_resolution = resolution_ / factor;
+        float new_resolution = resolution_ * factor;
 
         OccupancyGrid down_sampling(new_width, new_height, new_resolution, origin_x_, origin_y_);
+        down_sampling.log_odds_.resize(new_width * new_height, L_MIN);
 
         for (int new_cy = 0; new_cy < new_height; ++new_cy)
         {
@@ -305,6 +419,7 @@ namespace cartographer_reinvented
 
         return down_sampling;
     }
+
 
 
 

@@ -1,0 +1,13 @@
+submap_manager:
+  width: 400
+  height: 400
+  resolution: 0.05
+  max_scans_per_submap: 100
+  min_scan_for_localization: 15
+
+localization:
+  max_iterations: 10
+  learning_rate: 0.05
+  max_allowed_drift: 0.20          # rate limit on map->odom correction, m/s
+  max_allowed_angular_drift: 0.26  # rate limit on map->odom correction, rad/s
+  downsample_factor: 4

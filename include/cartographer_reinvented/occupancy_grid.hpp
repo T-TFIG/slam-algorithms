@@ -8,7 +8,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <rclcpp/rclcpp.hpp>
-
+#include "cartographer_reinvented/config.hpp"
 
 namespace cartographer_reinvented
 {
@@ -19,6 +19,7 @@ public:
     // ── constructor ───────────────────────────────────────────────────────────
     OccupancyGrid(int width, int height, float resolution,
                   float origin_x, float origin_y);
+    explicit OccupancyGrid(const SlamConfig & config);
 
     // ── scan preprocessing ────────────────────────────────────────────────────
     // converts raw LaserScan (polar) into clean Cartesian points in robot frame
@@ -41,7 +42,7 @@ public:
 
     // ── main update entry point ───────────────────────────────────────────────
     // takes clean Cartesian points + robot pose, runs Bresenham, updates grid
-    void insert_scan(const std::vector<Eigen::Vector2f> & points,
+    float insert_scan(const std::vector<Eigen::Vector2f> & points,
                      float robot_x, float robot_y, float robot_theta);
 
     // ── scan matcher support  (Stage 2 — Gauss-Newton) ───────────────────────
@@ -50,6 +51,11 @@ public:
 
     // ── RTCSM pyramid support  (Stage 1 — branch-and-bound) ──────────────────
     OccupancyGrid downsample(int factor) const;
+
+    // localization lidar odometry
+    void localization(const std::vector<Eigen::Vector2f> & points,
+                       float & robot_x, float & robot_y, float & robot_theta,
+                       int max_iterations, float learning_rate, int downsample_factor) const;
 
     // ── ROS output ────────────────────────────────────────────────────────────
     nav_msgs::msg::OccupancyGrid to_ros_msg(const std::string & frame_id,
