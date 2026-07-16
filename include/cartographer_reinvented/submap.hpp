@@ -26,6 +26,12 @@ public:
     bool frozen() const { return frozen_; }
     int  scan_count() const { return scan_count_; }
 
+    // rigidly translate this submap's frame (see OccupancyGrid::set_origin)
+    // — allowed even when frozen: freezing locks the CONTENT, but the
+    // back-end may still re-align WHERE the content sits after a
+    // pose-graph optimization
+    void set_origin(float ox, float oy) { grid_.set_origin(ox, oy); }
+
 private:
     OccupancyGrid grid_;
     int  scan_count_;

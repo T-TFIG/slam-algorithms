@@ -24,6 +24,8 @@ add_library(${PROJECT_NAME}
   src/occupancy_grid.cpp
   src/submap_manager.cpp
   src/submap.cpp
+  src/pose_graph.cpp
+  src/loop_closure_detector.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PUBLIC

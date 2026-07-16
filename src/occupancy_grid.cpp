@@ -183,17 +183,86 @@ namespace cartographer_reinvented
         robot_theta = std::atan2(std::sin(robot_theta), std::cos(robot_theta));
     }
 
+    // Correlative (grid-search) pre-step: before Gauss-Newton refines from
+    // wherever it's seeded, exhaustively score a window of candidate poses
+    // around the seed against `grid` (reusing match_score(), already used
+    // elsewhere for accept/reject decisions) and jump to whichever one
+    // scores best. This is what actually fixes convergence to a wrong local
+    // minimum when the seed is far enough off (confirmed this session: fast
+    // rotation pushes match quality down to 0.03-0.5) — Gauss-Newton alone
+    // only ever walks downhill from its start point and has no way to
+    // recover from a bad seed on its own. Deliberately NOT true
+    // branch-and-bound (no upper-bound pruning of the search tree) — a
+    // plain exhaustive sweep over a modest, shrinking window at each
+    // pyramid level, simpler to verify and sufficient at this project's
+    // scale (small local submaps, scans gated by movement, not every raw
+    // lidar tick).
+    static void correlative_search(const OccupancyGrid & grid,
+                                    const std::vector<Eigen::Vector2f> & points,
+                                    float & robot_x, float & robot_y, float & robot_theta,
+                                    float linear_window, float angular_window, int steps)
+    {
+        if (points.empty() || steps <= 0) return;
+
+        // seed itself is the baseline candidate — a swept candidate only
+        // replaces it if it has real coverage AND strictly beats this
+        // score, so the search can never land on something worse than the
+        // seed. match_score()'s 0.0f zero-coverage sentinel is unambiguous
+        // (get_probability()'s logistic form can never itself produce
+        // exactly 0.0f), so a zero-coverage candidate can never win here.
+        int best_in_bounds = 0;
+        float best_score = grid.match_score(points, robot_x, robot_y, robot_theta, best_in_bounds);
+        float best_x = robot_x, best_y = robot_y, best_theta = robot_theta;
+
+        float lin_step = (steps > 1) ? (2.0f * linear_window / static_cast<float>(steps - 1)) : 0.0f;
+        float ang_step = (steps > 1) ? (2.0f * angular_window / static_cast<float>(steps - 1)) : 0.0f;
+        int half = steps / 2;
+
+        for (int ix = -half; ix <= half; ++ix)
+        {
+            for (int iy = -half; iy <= half; ++iy)
+            {
+                for (int ith = -half; ith <= half; ++ith)
+                {
+                    if (ix == 0 && iy == 0 && ith == 0) continue;  // already have the seed's own score
+
+                    float cand_x = robot_x + static_cast<float>(ix) * lin_step;
+                    float cand_y = robot_y + static_cast<float>(iy) * lin_step;
+                    float cand_theta = robot_theta + static_cast<float>(ith) * ang_step;
+
+                    int cand_in_bounds = 0;
+                    float cand_score = grid.match_score(points, cand_x, cand_y, cand_theta, cand_in_bounds);
+
+                    if (cand_in_bounds > 0 && cand_score > best_score)
+                    {
+                        best_score = cand_score;
+                        best_x = cand_x;
+                        best_y = cand_y;
+                        best_theta = cand_theta;
+                    }
+                }
+            }
+        }
+
+        robot_x = best_x;
+        robot_y = best_y;
+        robot_theta = best_theta;
+    }
+
     void OccupancyGrid::localization(const std::vector<Eigen::Vector2f> & points,
                                       float & robot_x, float & robot_y, float & robot_theta,
-                                      int max_iterations, float /*learning_rate*/, int downsample_factor) const
+                                      int max_iterations, float /*learning_rate*/, int downsample_factor,
+                                      float correlative_linear_window, float correlative_angular_window,
+                                      int correlative_steps, float correlative_trigger_threshold) const
     {
         if (points.empty()) return;
 
-        // Coarse-to-fine: match on a heavily downsampled (blurred) grid first so a
-        // far-off initial guess still finds the right basin, then refine on finer
-        // grids for accuracy. This makes the matcher robust to the large per-scan
-        // pose jumps that happen during fast rotation, which single-resolution
-        // matching handles poorly.
+        float seed_x = robot_x, seed_y = robot_y, seed_theta = robot_theta;
+
+        // Attempt 1: plain coarse-to-fine Gauss-Newton, exactly as before
+        // this feature existed — no candidate search at all. This is the
+        // fast path and stays completely untouched for the common case
+        // where odometry is already good.
         for (int factor = std::max(downsample_factor, 1); factor >= 1; factor /= 2)
         {
             if (factor == 1)
@@ -204,6 +273,69 @@ namespace cartographer_reinvented
             OccupancyGrid coarse = downsample(factor);
             gauss_newton_level(coarse, points, robot_x, robot_y, robot_theta, max_iterations);
         }
+
+        int gn_in_bounds = 0;
+        float gn_score = match_score(points, robot_x, robot_y, robot_theta, gn_in_bounds);
+
+        // If attempt 1 already looks solid (or there's nothing to verify
+        // against at all), stop here — this is the common case and must
+        // stay exactly as fast/behaved as plain Gauss-Newton always was.
+        if (gn_in_bounds == 0 || gn_score >= correlative_trigger_threshold) return;
+
+        // Attempt 2 (recovery only): attempt 1 scored badly, meaning the
+        // seed was likely outside Gauss-Newton's basin (e.g. a fast turn).
+        // Search a window of candidates around the ORIGINAL seed — not
+        // around attempt 1's already-bad result — then re-run the same
+        // coarse-to-fine Gauss-Newton from whichever candidate scores best
+        // at each level.
+        //
+        // This is NOT run unconditionally before Gauss-Newton (an earlier
+        // version of this code did that and made things measurably worse:
+        // the coarse pyramid levels are max-pooled/dilated, so a position
+        // that's actually wrong can score deceptively well against the
+        // blurred coarse grid, dragging an already-good seed away from the
+        // truth before Gauss-Newton ever got a chance — and since each
+        // finer level's window shrinks around whatever the previous level
+        // picked, that mistake could never be undone). Gating this behind
+        // "attempt 1 already failed" means the risky wide search only ever
+        // runs when there's real evidence something needs recovering, and
+        // the final full-resolution score comparison below (not the coarse
+        // search's own internal ranking) is what decides whether to trust
+        // its result.
+        float recovered_x = seed_x, recovered_y = seed_y, recovered_theta = seed_theta;
+        float window_scale = 1.0f;  // halved each level, tracked independently of
+                                     // `factor` so this stays correct even if
+                                     // downsample_factor isn't a clean power of 2
+        for (int factor = std::max(downsample_factor, 1); factor >= 1; factor /= 2)
+        {
+            if (factor == 1)
+            {
+                gauss_newton_level(*this, points, recovered_x, recovered_y, recovered_theta, max_iterations);
+                break;
+            }
+            OccupancyGrid coarse = downsample(factor);
+            correlative_search(coarse, points, recovered_x, recovered_y, recovered_theta,
+                                correlative_linear_window * window_scale,
+                                correlative_angular_window * window_scale,
+                                correlative_steps);
+            gauss_newton_level(coarse, points, recovered_x, recovered_y, recovered_theta, max_iterations);
+            window_scale *= 0.5f;
+        }
+
+        // Only keep the recovery attempt if it PROVABLY beats attempt 1 on
+        // the full-resolution grid — never trust the coarse search's own
+        // ranking as ground truth. If it doesn't help, fall back to
+        // attempt 1's result rather than something worse.
+        int recovered_in_bounds = 0;
+        float recovered_score = match_score(points, recovered_x, recovered_y, recovered_theta, recovered_in_bounds);
+
+        if (recovered_in_bounds > 0 && recovered_score > gn_score)
+        {
+            robot_x = recovered_x;
+            robot_y = recovered_y;
+            robot_theta = recovered_theta;
+        }
+        // else: robot_x/y/theta already hold attempt 1's result, untouched.
     }
 
     float OccupancyGrid::insert_scan(const std::vector<Eigen::Vector2f> & points, float robot_x, float robot_y, float robot_theta)
@@ -363,6 +495,47 @@ namespace cartographer_reinvented
         return interpolated_prob;
     }
 
+
+    float OccupancyGrid::match_score(const std::vector<Eigen::Vector2f> & points,
+                                      float robot_x, float robot_y, float robot_theta,
+                                      int & out_in_bounds_count) const
+    {
+        out_in_bounds_count = 0;
+        if (points.empty()) return 0.0f;
+
+        float cos_t = std::cos(robot_theta);
+        float sin_t = std::sin(robot_theta);
+
+        // Only average over points that actually land inside this grid's
+        // own window — interpolate() returns exactly 0.5f ("unknown") for
+        // anything out of bounds, so including out-of-bounds points here
+        // silently drags the average toward 0.5 regardless of how good the
+        // alignment actually is. That's harmless when a submap covers the
+        // whole lidar range, but with a small, recentered submap and a
+        // long-range lidar, most of a scan's points fall outside the
+        // window by simple geometry — averaging them in made this score
+        // structurally incapable of exceeding a normal threshold almost
+        // ever, independent of match quality (confirmed empirically: scores
+        // were landing at ~0.500 across nearly every scan).
+        float sum = 0.0f;
+        int in_bounds_count = 0;
+        for (const auto & p : points)
+        {
+            float wx = (p.x() * cos_t) - (p.y() * sin_t) + robot_x;
+            float wy = (p.x() * sin_t) + (p.y() * cos_t) + robot_y;
+
+            int cx = 0, cy = 0;
+            world_to_cell(wx, wy, cx, cy);
+            if (!in_bounds(cx, cy)) continue;
+
+            sum += interpolate(wx, wy);
+            ++in_bounds_count;
+        }
+
+        out_in_bounds_count = in_bounds_count;
+        if (in_bounds_count == 0) return 0.0f;  // nothing in this grid's window to verify against
+        return sum / static_cast<float>(in_bounds_count);
+    }
 
     Eigen::Vector2f OccupancyGrid::gradient(float wx, float wy) const
     {

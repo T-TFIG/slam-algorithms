@@ -1,13 +1,36 @@
 submap_manager:
-  width: 400
-  height: 400
+  width: 200                 # 10x10m local window (slam_toolbox's ballpark), recentered on the robot at each rollover. 5x5m was tried and is too small for this warehouse: from aisle centers/spawn, the nearest structure sits beyond the 2.5m half-width, leaving the matcher zero reference coverage (measured: map stayed completely empty at spawn) and forcing blind odometry-only insertion.
+  height: 200
   resolution: 0.05
   max_scans_per_submap: 100
   min_scan_for_localization: 15
+  global_map_width: 400      # published /map size, independent of submap size — preserves the old 20x20m total published extent
+  global_map_height: 400
+  submap_rollover_distance_fraction: 0.5  # spawn a new submap once the robot is this fraction of the half-width from the active submap's center, on top of the scan-count trigger — keeps rollover cadence tied to physical distance, not just scan count, so a small submap can't be outrun before it rolls over
 
 localization:
-  max_iterations: 10
+  max_iterations: 10       # REVERTED from 25 (step 1 experiment, failed): raising iteration budget did NOT improve precision — it let Gauss-Newton wander further down weakly-constrained directions (e.g. along a long straight wall, which gives ~no information along its own axis) where the fixed small damping (1e-3*I) doesn't fully regularize the solve. Measured: match-quality median collapsed from ~0.5-0.8 to 0.42 and loop closures dropped to zero. Fixing the real ceiling needs the damping/covariance itself to adapt to how well-constrained each match is (see Step 3), not a bigger iteration budget.
   learning_rate: 0.05
-  max_allowed_drift: 0.20          # rate limit on map->odom correction, m/s
-  max_allowed_angular_drift: 0.26  # rate limit on map->odom correction, rad/s
+  max_allowed_drift: 0.30          # rate limit on map->odom correction, m/s — raised from 0.20: mecanum slip during spins produces XY drift bursts the correction must be able to chase down quickly
+  max_allowed_angular_drift: 0.15 # rate limit on map->odom correction, rad/s — reduced: heading is now anchored to the gyro (see heading_correction_tau), so the matcher only needs small short-term heading tweaks, and a tight cap limits how hard a bad match can yank heading
+  heading_correction_tau: 15.0     # s — heading component of the map->odom correction leaks back toward the gyro-fused odometry heading with this time constant. Measured basis: gyro heading error ~0.7 deg through hard maneuvers vs 6 deg accumulated by the scan matcher's heading random walk over one loop (the bent-map root cause). Position correction is NOT leaked — encoders slip, the matcher genuinely owns XY.
   downsample_factor: 4
+  correlative_linear_window: 0.6      # m, half-width at coarsest pyramid level, halved each finer level. Measured: mecanum spin slip leaves ~0.3m XY error after hard spins (heading stays fine — gyro-fused EKF), so the recovery search must reach comfortably past 0.3m or it just misses every time. Recovery-only cost: this search doesn't run during normal driving.
+  correlative_angular_window: 0.436   # rad (~25 deg), half-width at coarsest pyramid level — heading error measured tiny (~0.7 deg) even after hard spins, no need to widen
+  correlative_steps: 7                # candidates per axis per level — raised with the wider linear window to keep step size (~0.2m) within the coarse level's Gauss-Newton basin
+  correlative_trigger_threshold: 0.65  # only run the correlative recovery search when a plain Gauss-Newton match's own score falls below this — kept ABOVE scan_match_score_threshold (0.6) so recovery gets a chance to rescue borderline scans before the final accept/reject gate, not just already-rejected ones
+  fast_turn_angular_rate: 0.8          # rad/s — above this measured rotation rate, insertion demands the stricter score below, and unverifiable (zero-coverage/bootstrap) scans are skipped entirely: odometry is least trustworthy mid-spin (wheel slip), exactly when blind insertion smears walls
+  fast_turn_score_threshold: 0.7       # stricter accept bar used instead of scan_match_score_threshold while turning faster than fast_turn_angular_rate (rescaled with the other thresholds for the 10x10m score distribution)
+  scan_match_score_threshold: 0.68 # MAP-INSERTION gate (strict): only scans matching this well get written into the map. Raised per user request (draw only when confident, accept slower fill for thinner walls): ~p76 of the measured live-loop distribution (median 0.507, p75 0.671) → ~24% of scans insert, ~5Hz of map updates.
+  pose_correction_score_threshold: 0.4  # POSE-CORRECTION floor: below this score the match contributes nothing (true garbage / wrong minimum). Above it, the correction gain scales continuously up to full trust at pose_correction_full_trust_score — no binary cliff.
+  pose_correction_full_trust_score: 0.85  # score earning full correction gain (Kalman-gain-style confidence weighting, user-proposed): e.g. a 0.85 match applies its full rate-limited refinement, a 0.5 match applies ~22% of it, below 0.4 none — mediocre matches now nudge the pose gently instead of either being ignored or trusted outright
+
+back_end:
+  sequential_information: 10.0      # weight on each submap-to-submap odometry edge
+  loop_closure_search_radius: 3.0   # m — only attempt verification within this distance; must stay comfortably under the submap half-width (5m for a 10x10m submap). Was 1.8 (sized for 5x5m submaps) — too tight: a full user loop drive produced ZERO closure attempts, so retroactive realignment (the thick-wall healer) never ran.
+  loop_closure_min_index_gap: 3     # skip submaps this close in time (already linked sequentially)
+  loop_closure_score_threshold: 0.5 # min average match probability to accept a loop closure — rescaled to the 10x10m score distribution (live median 0.507); the old 0.6 sat above the median, silently rejecting nearly every genuine revisit
+  loop_closure_information: 50.0    # weight on an accepted loop-closure edge (> sequential)
+  max_correction_dist: 1.0          # m — reject a verification match that moved implausibly far
+  max_correction_angle: 0.52        # rad (~30 deg) — same, for rotation
+  pose_graph_max_iterations: 20
